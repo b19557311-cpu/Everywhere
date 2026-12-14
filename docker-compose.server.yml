@@ -17,10 +17,14 @@ services:
       EVERYWHERE_SERVER_ENABLE_SHELL: "false"
     volumes:
       - everywhere-server-data:/data
-      - ./workspace-mount:/workspace:rw
+      - everywhere-server-workspace:/workspace
     read_only: true
     tmpfs:
       - /tmp
 
 volumes:
   everywhere-server-data:
+  everywhere-server-workspace:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs

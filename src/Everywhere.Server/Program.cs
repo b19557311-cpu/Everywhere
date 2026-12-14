@@ -65,12 +65,12 @@ builder.Services.AddDbContext<ServerDbContext>(options =>
     options.UseSqlite($"Data Source={Path.Combine(settings.DataDirectory, "server.db")}"));
 
 builder.Services.AddScoped<ConversationRepository>();
-builder.Services.AddSingleton<BuiltinToolProvider>();
-builder.Services.AddSingleton<ServerMcpHost>();
+builder.Services.AddScoped<BuiltinToolProvider>();
+builder.Services.AddScoped<ServerMcpHost>();
 builder.Services.AddSingleton<ServerSkillCatalog>();
 builder.Services.AddSingleton<HeadlessChatClientFactory>();
 builder.Services.AddSingleton<ToolApprovalBroker>();
-builder.Services.AddSingleton<ServerAgentLoop>();
+builder.Services.AddScoped<ServerAgentLoop>();
 
 var app = builder.Build();
 

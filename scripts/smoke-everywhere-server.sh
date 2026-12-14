@@ -28,6 +28,7 @@ export OPENAI_API_KEY="test-key"
 export EVERYWHERE_SERVER_DATA_DIR="${ROOT}/.smoke-data"
 export EVERYWHERE_SERVER_WORKSPACE_DIR="${ROOT}/.smoke-workspace"
 export ASPNETCORE_URLS="http://127.0.0.1:${SERVER_PORT}"
+rm -rf "${EVERYWHERE_SERVER_DATA_DIR}"
 mkdir -p "${EVERYWHERE_SERVER_DATA_DIR}" "${EVERYWHERE_SERVER_WORKSPACE_DIR}"
 
 dotnet run --project "${ROOT}/src/Everywhere.Server/Everywhere.Server.csproj" --no-launch-profile &

@@ -31,7 +31,7 @@ public static class ConversationEndpoints
             return Results.NotFound();
         }
 
-        var messages = await repository.GetMessagesAsync(id, cancellationToken);
+        var messages = await repository.GetRecentMessagesAsync(id, 500, cancellationToken);
         return Results.Json(new
         {
             conversation.Id,

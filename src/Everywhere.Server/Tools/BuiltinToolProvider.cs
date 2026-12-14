@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using Everywhere.Server.Configuration;
+using Everywhere.Server.Skills;
 using Microsoft.Extensions.AI;
 
 namespace Everywhere.Server.Tools;
@@ -13,11 +14,13 @@ public sealed class BuiltinToolProvider
 {
     private readonly ServerSettings _settings;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ServerSkillCatalog _skills;
 
-    public BuiltinToolProvider(ServerSettings settings, IHttpClientFactory httpClientFactory)
+    public BuiltinToolProvider(ServerSettings settings, IHttpClientFactory httpClientFactory, ServerSkillCatalog skills)
     {
         _settings = settings;
         _httpClientFactory = httpClientFactory;
+        _skills = skills;
     }
 
     public IReadOnlyList<AITool> GetTools()
@@ -33,6 +36,8 @@ public sealed class BuiltinToolProvider
             tools.Add(AIFunctionFactory.Create(ReadWorkspaceFileAsync, new AIFunctionFactoryOptions { Name = "read_workspace_file" }));
             tools.Add(AIFunctionFactory.Create(WriteWorkspaceFileAsync, new AIFunctionFactoryOptions { Name = "write_workspace_file" }));
         }
+
+        tools.Add(AIFunctionFactory.Create(ReadSkillInstructionsAsync, new AIFunctionFactoryOptions { Name = "read_skill_instructions" }));
 
         if (_settings.Tools.EnableShell)
         {
@@ -56,13 +61,23 @@ public sealed class BuiltinToolProvider
         var client = _httpClientFactory.CreateClient(nameof(BuiltinToolProvider));
         using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        if (bytes.Length > _settings.Tools.WebFetchMaxBytes)
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var limit = _settings.Tools.WebFetchMaxBytes;
+        var buffer = new byte[Math.Min(limit, 81920)];
+        using var output = new MemoryStream(capacity: Math.Min(limit, 81920));
+        while (output.Length < limit)
         {
-            Array.Resize(ref bytes, _settings.Tools.WebFetchMaxBytes);
+            var toRead = (int)Math.Min(buffer.Length, limit - output.Length);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            output.Write(buffer, 0, read);
         }
 
-        return Encoding.UTF8.GetString(bytes);
+        return Encoding.UTF8.GetString(output.ToArray());
     }
 
     [Description("Read a UTF-8 text file under the configured workspace directory.")]
@@ -70,7 +85,7 @@ public sealed class BuiltinToolProvider
         [Description("Relative path inside the workspace.")] string path,
         CancellationToken cancellationToken = default)
     {
-        var fullPath = ResolveWorkspacePath(path);
+        var fullPath = WorkspacePathPolicy.ResolvePath(_settings.WorkspaceDirectory, path);
         var info = new FileInfo(fullPath);
         if (!info.Exists)
         {
@@ -91,7 +106,7 @@ public sealed class BuiltinToolProvider
         [Description("File contents.")] string content,
         CancellationToken cancellationToken = default)
     {
-        var fullPath = ResolveWorkspacePath(path);
+        var fullPath = WorkspacePathPolicy.ResolvePath(_settings.WorkspaceDirectory, path);
         var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
@@ -106,6 +121,15 @@ public sealed class BuiltinToolProvider
 
         await File.WriteAllBytesAsync(fullPath, bytes, cancellationToken);
         return $"Wrote {bytes.Length} bytes to {path}";
+    }
+
+    [Description("Load the full SKILL.md body for a configured skill id.")]
+    public Task<string> ReadSkillInstructionsAsync(
+        [Description("Skill id from the catalog (folder name).")] string skillId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(_skills.GetSkillBody(skillId));
     }
 
     [Description("Run a shell command in the workspace. Disabled unless explicitly enabled in server configuration.")]
@@ -146,35 +170,30 @@ public sealed class BuiltinToolProvider
             var stderr = await stderrTask;
             return $"exit={process.ExitCode}\nstdout:\n{stdout}\nstderr:\n{stderr}";
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            try
+            TryKillProcessTree(process);
+            if (!cancellationToken.IsCancellationRequested)
             {
-                process.Kill(entireProcessTree: true);
-            }
-            catch
-            {
-                // Best effort.
+                throw new TimeoutException("Shell command timed out.");
             }
 
-            throw new TimeoutException("Shell command timed out.");
+            throw;
         }
     }
 
-    private string ResolveWorkspacePath(string relativePath)
+    private static void TryKillProcessTree(Process process)
     {
-        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+        try
         {
-            throw new InvalidOperationException("Path must be relative to the workspace root.");
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
         }
-
-        var root = Path.GetFullPath(_settings.WorkspaceDirectory);
-        var combined = Path.GetFullPath(Path.Combine(root, relativePath));
-        if (!combined.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        catch
         {
-            throw new InvalidOperationException("Path escapes the workspace root.");
+            // Best effort.
         }
-
-        return combined;
     }
 }

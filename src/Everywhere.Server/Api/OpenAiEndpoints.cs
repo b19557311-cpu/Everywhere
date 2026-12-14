@@ -8,6 +8,8 @@ namespace Everywhere.Server.Api;
 
 public static class OpenAiEndpoints
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
     public static void MapOpenAiEndpoints(this WebApplication app)
     {
         app.MapGet("/v1/models", ListModels).RequireAuthorization();
@@ -16,24 +18,11 @@ public static class OpenAiEndpoints
 
     private static IResult ListModels(ServerSettings settings)
     {
-        var models = new HashSet<string>(StringComparer.Ordinal);
-        if (!string.IsNullOrWhiteSpace(settings.Provider.ModelId))
-        {
-            models.Add(settings.Provider.ModelId);
-        }
-
-        foreach (var model in settings.Provider.AdditionalModelIds)
-        {
-            if (!string.IsNullOrWhiteSpace(model))
-            {
-                models.Add(model);
-            }
-        }
-
         var payload = new
         {
             @object = "list",
-            data = models.Select(static id => new { id, @object = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "everywhere-server" })
+            data = ModelCatalog.GetAllowedModelIds(settings)
+                .Select(static id => new { id, @object = "model", created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), owned_by = "everywhere-server" })
         };
         return Results.Json(payload);
     }
@@ -45,40 +34,77 @@ public static class OpenAiEndpoints
         CancellationToken cancellationToken
     )
     {
-        var body = await JsonSerializer.DeserializeAsync<ChatCompletionRequest>(request.Body, cancellationToken: cancellationToken);
+        ChatCompletionRequest? body;
+        try
+        {
+            body = await JsonSerializer.DeserializeAsync<ChatCompletionRequest>(request.Body, JsonOptions, cancellationToken);
+        }
+        catch (JsonException ex)
+        {
+            return Results.BadRequest(new { error = $"Invalid JSON payload: {ex.Message}" });
+        }
+
         if (body is null || body.Messages is not { Count: > 0 })
         {
             return Results.BadRequest(new { error = "messages are required" });
         }
 
-        var userMessage = body.Messages.LastOrDefault(static m => string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase))?.ContentAsString();
-        if (string.IsNullOrWhiteSpace(userMessage))
+        if (!ModelCatalog.TryResolveRequestedModel(settings, body.Model, out var resolvedModel, out var modelError))
         {
-            return Results.BadRequest(new { error = "last user message is required" });
+            return Results.BadRequest(new { error = modelError });
         }
 
-        var systemPrompt = body.Messages.FirstOrDefault(static m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))?.ContentAsString();
-        var conversationId = request.Headers.TryGetValue("X-Everywhere-Conversation-Id", out var header) ? header.ToString() : body.User;
+        var clientMessages = body.Messages
+            .Where(static m => !string.IsNullOrWhiteSpace(m.Role))
+            .Select(static m => new IncomingChatMessage(m.Role, m.ContentAsString() ?? string.Empty))
+            .Where(static m => !string.IsNullOrWhiteSpace(m.Content))
+            .ToList();
 
-        var runRequest = new AgentRunRequest(userMessage, conversationId, systemPrompt);
-        var model = body.Model ?? settings.Provider.ModelId ?? "everywhere-server";
+        if (clientMessages.All(static m => !string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase)))
+        {
+            return Results.BadRequest(new { error = "at least one user message is required" });
+        }
+
+        var systemPrompt = clientMessages.FirstOrDefault(static m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))?.Content;
+        var conversationId = request.Headers.TryGetValue("X-Everywhere-Conversation-Id", out var header) ? header.ToString() : null;
+        var runRequest = new AgentRunRequest(resolvedModel, conversationId, systemPrompt, clientMessages);
 
         if (body.Stream == true)
         {
+            var completionId = $"chatcmpl-{Guid.NewGuid():N}";
             return Results.Stream(async stream =>
             {
                 await foreach (var chunk in agent.StreamAsync(runRequest, cancellationToken))
                 {
                     if (chunk.IsDone)
                     {
+                        if (!string.IsNullOrEmpty(chunk.FinishReason))
+                        {
+                            var terminal = new ChatCompletionChunkResponse
+                            {
+                                Id = completionId,
+                                Model = resolvedModel,
+                                Choices =
+                                [
+                                    new ChatCompletionChunkChoice
+                                    {
+                                        Index = 0,
+                                        Delta = new ChatCompletionDelta(),
+                                        FinishReason = chunk.FinishReason
+                                    }
+                                ]
+                            };
+                            await WriteSseAsync(stream, JsonSerializer.Serialize(terminal, JsonOptions));
+                        }
+
                         await WriteSseAsync(stream, "[DONE]");
                         break;
                     }
 
                     var payload = new ChatCompletionChunkResponse
                     {
-                        Id = $"chatcmpl-{Guid.NewGuid():N}",
-                        Model = model,
+                        Id = completionId,
+                        Model = resolvedModel,
                         Choices =
                         [
                             new ChatCompletionChunkChoice
@@ -88,7 +114,7 @@ public static class OpenAiEndpoints
                             }
                         ]
                     };
-                    await WriteSseAsync(stream, JsonSerializer.Serialize(payload));
+                    await WriteSseAsync(stream, JsonSerializer.Serialize(payload, JsonOptions));
                 }
             }, "text/event-stream");
         }
@@ -97,7 +123,7 @@ public static class OpenAiEndpoints
         var completion = new ChatCompletionResponse
         {
             Id = $"chatcmpl-{Guid.NewGuid():N}",
-            Model = model,
+            Model = result.ModelUsed,
             Choices =
             [
                 new ChatCompletionChoice
@@ -108,7 +134,7 @@ public static class OpenAiEndpoints
                 }
             ]
         };
-        return Results.Json(completion);
+        return Results.Json(completion, JsonOptions);
     }
 
     private static async Task WriteSseAsync(Stream stream, string data)
@@ -216,6 +242,9 @@ file sealed class ChatCompletionChunkChoice
 
     [JsonPropertyName("delta")]
     public ChatCompletionDelta Delta { get; set; } = new();
+
+    [JsonPropertyName("finish_reason")]
+    public string? FinishReason { get; set; }
 }
 
 file sealed class ChatCompletionDelta

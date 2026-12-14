@@ -8,11 +8,42 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def tool_result_text(messages: list[dict]) -> str | None:
+    for message in reversed(messages):
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        if not isinstance(content, str):
+            continue
+        if "Tool execution denied" in content or content.startswith("Tool error:"):
+            return None
+        return content
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MockOpenAI/1.0"
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def do_GET(self) -> None:
+        if self.path.rstrip("/") == "/fixture":
+            body = b"fixture-ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_error(404)
 
     def do_POST(self) -> None:
         if self.path.rstrip("/") != "/v1/chat/completions":
@@ -27,10 +58,10 @@ class Handler(BaseHTTPRequestHandler):
             payload = {}
 
         messages = payload.get("messages") or []
-        has_tool_result = any(m.get("role") == "tool" for m in messages)
+        tool_result = tool_result_text(messages)
 
-        if has_tool_result:
-            content = "Mock assistant completed after tool execution."
+        if tool_result is not None:
+            content = f"Mock assistant completed after tool execution. Result prefix: {tool_result[:32]}"
             finish_reason = "stop"
             tool_calls = None
         else:
@@ -42,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
                     "type": "function",
                     "function": {
                         "name": "web_fetch",
-                        "arguments": json.dumps({"url": "https://example.com"}),
+                        "arguments": json.dumps({"url": "http://127.0.0.1:9898/fixture"}),
                     },
                 }
             ]

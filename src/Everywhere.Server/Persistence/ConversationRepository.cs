@@ -1,13 +1,16 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 
 namespace Everywhere.Server.Persistence;
 
 public sealed class ConversationRepository(ServerDbContext db)
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ConversationLocks = new(StringComparer.Ordinal);
+
     public async Task<IReadOnlyList<ConversationEntity>> ListAsync(int limit, CancellationToken cancellationToken)
     {
         return await db.Conversations
-            .OrderByDescending(static c => c.UpdatedAtUtc)
+            .OrderByDescending(static c => c.UpdatedAtUtcTicks)
             .Take(limit)
             .AsNoTracking()
             .ToListAsync(cancellationToken);
@@ -18,13 +21,21 @@ public sealed class ConversationRepository(ServerDbContext db)
         return await db.Conversations.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, cancellationToken);
     }
 
-    public async Task<IReadOnlyList<MessageEntity>> GetMessagesAsync(string conversationId, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MessageEntity>> GetRecentMessagesAsync(
+        string conversationId,
+        int limit,
+        CancellationToken cancellationToken
+    )
     {
-        return await db.Messages
+        var recent = await db.Messages
             .Where(m => m.ConversationId == conversationId)
-            .OrderBy(static m => m.Sequence)
+            .OrderByDescending(static m => m.Sequence)
+            .Take(limit)
             .AsNoTracking()
             .ToListAsync(cancellationToken);
+
+        recent.Reverse();
+        return recent;
     }
 
     public async Task<ConversationEntity> EnsureConversationAsync(string? conversationId, CancellationToken cancellationToken)
@@ -44,6 +55,8 @@ public sealed class ConversationRepository(ServerDbContext db)
             Id = string.IsNullOrWhiteSpace(conversationId) ? Guid.NewGuid().ToString("N") : conversationId,
             CreatedAtUtc = now,
             UpdatedAtUtc = now,
+            CreatedAtUtcTicks = now.UtcTicks,
+            UpdatedAtUtcTicks = now.UtcTicks,
             Title = "New conversation"
         };
         db.Conversations.Add(entity);
@@ -53,24 +66,35 @@ public sealed class ConversationRepository(ServerDbContext db)
 
     public async Task AppendMessagesAsync(string conversationId, IEnumerable<(string Role, string Content)> messages, CancellationToken cancellationToken)
     {
-        var sequence = await db.Messages.Where(m => m.ConversationId == conversationId).MaxAsync(static m => (int?)m.Sequence, cancellationToken) ?? 0;
-        var now = DateTimeOffset.UtcNow;
-        foreach (var (role, content) in messages)
+        var gate = ConversationLocks.GetOrAdd(conversationId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            sequence++;
-            db.Messages.Add(new MessageEntity
+            var sequence = await db.Messages.Where(m => m.ConversationId == conversationId).MaxAsync(static m => (int?)m.Sequence, cancellationToken) ?? 0;
+            var now = DateTimeOffset.UtcNow;
+            foreach (var (role, content) in messages)
             {
-                Id = Guid.NewGuid().ToString("N"),
-                ConversationId = conversationId,
-                Sequence = sequence,
-                Role = role,
-                Content = content,
-                CreatedAtUtc = now
-            });
-        }
+                sequence++;
+                db.Messages.Add(new MessageEntity
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    ConversationId = conversationId,
+                    Sequence = sequence,
+                    Role = role,
+                    Content = content,
+                    CreatedAtUtc = now,
+                    CreatedAtUtcTicks = now.UtcTicks
+                });
+            }
 
-        var conversation = await db.Conversations.FirstAsync(c => c.Id == conversationId, cancellationToken);
-        conversation.UpdatedAtUtc = now;
-        await db.SaveChangesAsync(cancellationToken);
+            var conversation = await db.Conversations.FirstAsync(c => c.Id == conversationId, cancellationToken);
+            conversation.UpdatedAtUtc = now;
+            conversation.UpdatedAtUtcTicks = now.UtcTicks;
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 }

@@ -13,8 +13,6 @@ public sealed class ServerMcpHost : IAsyncDisposable
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<ServerMcpHost> _logger;
-    private readonly List<McpClientHolder> _clients = [];
-
     public ServerMcpHost(
         ServerSettings settings,
         IHttpClientFactory httpClientFactory,
@@ -28,10 +26,13 @@ public sealed class ServerMcpHost : IAsyncDisposable
         _logger = logger;
     }
 
-    public async Task<IReadOnlyList<AITool>> LoadToolsAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Creates a per-request tool scope that owns MCP clients for the lifetime of one agent run.
+    /// </summary>
+    public async Task<McpToolScope> CreateToolScopeAsync(CancellationToken cancellationToken)
     {
-        await DisposeAsync();
         var tools = new List<AITool>();
+        var clients = new List<McpClientHolder>();
         foreach (var server in _settings.Mcp.Servers)
         {
             if (string.IsNullOrWhiteSpace(server.Id))
@@ -42,7 +43,7 @@ public sealed class ServerMcpHost : IAsyncDisposable
             try
             {
                 var client = await ConnectAsync(server, cancellationToken);
-                _clients.Add(client);
+                clients.Add(client);
                 var listed = await client.Client.ListToolsAsync(cancellationToken: cancellationToken);
                 foreach (var tool in listed)
                 {
@@ -56,7 +57,7 @@ public sealed class ServerMcpHost : IAsyncDisposable
             }
         }
 
-        return tools;
+        return new McpToolScope(tools, clients.Select(static c => (IAsyncDisposable)c).ToList());
     }
 
     private async Task<McpClientHolder> ConnectAsync(McpServerDefinition server, CancellationToken cancellationToken)
@@ -104,15 +105,7 @@ public sealed class ServerMcpHost : IAsyncDisposable
         return new McpClientHolder(mcpClient);
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        foreach (var holder in _clients)
-        {
-            await holder.DisposeAsync();
-        }
-
-        _clients.Clear();
-    }
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
     private sealed class McpClientHolder(McpClient client) : IAsyncDisposable
     {
@@ -121,6 +114,27 @@ public sealed class ServerMcpHost : IAsyncDisposable
         public async ValueTask DisposeAsync()
         {
             await Client.DisposeAsync();
+        }
+    }
+
+    public sealed class McpToolScope : IAsyncDisposable
+    {
+        private readonly IReadOnlyList<IAsyncDisposable> _clientsToDispose;
+
+        public McpToolScope(IReadOnlyList<AITool> tools, IReadOnlyList<IAsyncDisposable> clients)
+        {
+            Tools = tools;
+            _clientsToDispose = clients;
+        }
+
+        public IReadOnlyList<AITool> Tools { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            foreach (var client in _clientsToDispose)
+            {
+                await client.DisposeAsync();
+            }
         }
     }
 }

@@ -10,6 +10,8 @@ cp .env.example .env
 
 docker compose -f docker-compose.server.yml build
 docker compose -f docker-compose.server.yml up -d
+
+The compose file uses a named `everywhere-server-workspace` volume (tmpfs) so the container user can write inside `/workspace` without depending on a host bind mount's ownership.
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
@@ -37,7 +39,7 @@ Important environment variables (see `.env.example` for the full list):
 | `EVERYWHERE_SERVER_ENABLE_SHELL` | `false` by default; runs `/bin/bash -lc` as the container user when `true` |
 | `EVERYWHERE_SERVER_ENABLE_CLOUD` / `…_TELEMETRY` | Stay off by default |
 
-Nested settings (tool approval rules, MCP servers) live under the `EverywhereServer` section in JSON, or use `EVERYWHERE_SERVER__ToolApproval__DefaultDecision=AutoApprove` style env vars.
+Nested settings (tool approval rules, MCP servers) live under the `EverywhereServer` section in JSON. For environment variables use .NET's double-underscore nesting (for example `EverywhereServer__ToolApproval__ApprovalWebhookUrl=https://…`) or mount `EVERYWHERE_SERVER_SETTINGS_FILE`.
 
 ### MCP servers
 

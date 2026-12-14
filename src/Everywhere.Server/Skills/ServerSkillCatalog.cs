@@ -49,8 +49,18 @@ public sealed partial class ServerSkillCatalog
         }
 
         builder.AppendLine();
-        builder.AppendLine("When a skill applies, follow its instructions. Skill bodies are available on request via project documentation.");
+        builder.AppendLine("When a skill applies, call `read_skill_instructions` with its id to load the full SKILL.md body.");
         return builder.ToString();
+    }
+
+    public string GetSkillBody(string skillId)
+    {
+        if (_skills.TryGetValue(skillId, out var skill))
+        {
+            return skill.Body;
+        }
+
+        throw new KeyNotFoundException($"Skill '{skillId}' was not found.");
     }
 
     public IReadOnlyCollection<SkillEntry> List() => _skills.Values.OrderBy(static s => s.Id).ToList();

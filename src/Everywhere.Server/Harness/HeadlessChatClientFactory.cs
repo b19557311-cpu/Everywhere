@@ -16,17 +16,17 @@ namespace Everywhere.Server.Harness;
 /// Builds MEAI <see cref="IChatClient"/> instances using the same provider families as
 /// <c>Everywhere.Core/Harness/Sessions</c>, configured for headless deployment.
 /// </summary>
-public sealed class HeadlessChatClientFactory(
+public class HeadlessChatClientFactory(
     IHttpClientFactory httpClientFactory,
     ILoggerFactory loggerFactory
 )
 {
-    public IChatClient CreateChatClient(ServerSettings settings)
+    public virtual IChatClient CreateChatClient(ServerSettings settings, string modelId)
     {
         var provider = settings.Provider;
-        if (string.IsNullOrWhiteSpace(provider.ModelId))
+        if (string.IsNullOrWhiteSpace(modelId))
         {
-            throw new InvalidOperationException("Provider model id is not configured.");
+            throw new InvalidOperationException("Model id is not configured.");
         }
 
         if (!Enum.TryParse<ModelProviderSchema>(provider.Schema, ignoreCase: true, out var schema))
@@ -43,14 +43,15 @@ public sealed class HeadlessChatClientFactory(
 
         return schema switch
         {
-            ModelProviderSchema.OpenAI or ModelProviderSchema.OpenAIResponses =>
-                CreateOpenAiCompatibleChatClient(client, provider.ModelId, apiKey, loggerFactory),
+            ModelProviderSchema.OpenAI or ModelProviderSchema.Mistral =>
+                CreateOpenAiCompatibleChatClient(client, modelId, apiKey, loggerFactory),
+            ModelProviderSchema.OpenAIResponses =>
+                throw new NotSupportedException(
+                    "OpenAI Responses API is not supported by the headless server. Use Provider.Schema=OpenAI or an OpenAI-compatible chat-completions endpoint."),
             ModelProviderSchema.Anthropic =>
-                CreateAnthropicChatClient(client, provider.ModelId, apiKey, endpoint),
+                CreateAnthropicChatClient(client, modelId, apiKey, endpoint),
             ModelProviderSchema.Ollama =>
-                new OllamaApiClient(client, provider.ModelId),
-            ModelProviderSchema.Mistral =>
-                CreateOpenAiCompatibleChatClient(client, provider.ModelId, apiKey, loggerFactory),
+                new OllamaApiClient(client, modelId),
             ModelProviderSchema.Google or ModelProviderSchema.GoogleInteractions =>
                 throw new NotSupportedException(
                     "Native Gemini sessions are not enabled in the headless server yet. " +

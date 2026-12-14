@@ -46,22 +46,14 @@ public sealed class ServerAgentLoop
 
     public async Task<AgentRunResult> RunAsync(AgentRunRequest request, CancellationToken cancellationToken)
     {
-        using var chatClient = _chatClientFactory.CreateChatClient(_settings);
-        var tools = new List<AITool>(_builtinTools.GetTools());
-        tools.AddRange(await _mcpHost.LoadToolsAsync(cancellationToken));
-        var toolMap = tools
-            .OfType<AIFunction>()
-            .ToDictionary(static t => t.Name, static t => t, StringComparer.OrdinalIgnoreCase);
+        await using var mcpScope = await _mcpHost.CreateToolScopeAsync(cancellationToken);
+        using var chatClient = _chatClientFactory.CreateChatClient(_settings, request.ModelId);
+        var tools = CombineTools(mcpScope.Tools);
+        var toolMap = BuildToolMap(tools);
 
         var conversation = await _conversations.EnsureConversationAsync(request.ConversationId, cancellationToken);
         var messages = await BuildMessagesAsync(request, conversation.Id, cancellationToken);
-        var options = new ChatOptions
-        {
-            Tools = tools,
-            ToolMode = ChatToolMode.Auto,
-            Temperature = (float?)_settings.Provider.Temperature,
-            TopP = (float?)_settings.Provider.TopP
-        };
+        var options = CreateChatOptions(tools);
 
         var iterations = 0;
         var lastAssistantText = string.Empty;
@@ -74,55 +66,25 @@ public sealed class ServerAgentLoop
             var assistantMessage = response.Messages.LastOrDefault(static m => m.Role == ChatRole.Assistant);
             lastAssistantText = assistantMessage?.Text ?? lastAssistantText;
 
-            var functionCalls = response.Messages
-                .SelectMany(static m => m.Contents)
-                .OfType<FunctionCallContent>()
-                .Where(static c => !c.InformationalOnly)
-                .ToList();
-
+            var functionCalls = ExtractFunctionCalls(response.Messages);
             if (functionCalls.Count == 0)
             {
                 break;
             }
 
-            foreach (var call in functionCalls)
-            {
-                if (!toolMap.TryGetValue(call.Name, out var function))
-                {
-                    messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, $"Unknown tool '{call.Name}'.")]));
-                    continue;
-                }
-
-                var argsJson = JsonSerializer.Serialize(call.Arguments);
-                if (!await _approval.ApproveAsync(call.Name, argsJson, cancellationToken))
-                {
-                    messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, "Tool execution denied by approval policy.")]));
-                    continue;
-                }
-
-                try
-                {
-                    var result = await function.InvokeAsync(new AIFunctionArguments(call.Arguments), cancellationToken);
-                    var text = result?.ToString() ?? string.Empty;
-                    messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, text)]));
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Tool {ToolName} failed", call.Name);
-                    messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, $"Tool error: {ex.Message}")]));
-                }
-            }
+            await ExecuteFunctionCallsAsync(functionCalls, toolMap, messages, cancellationToken);
         }
 
+        var lastUserMessage = GetLastUserMessage(request.ClientMessages);
         await _conversations.AppendMessagesAsync(
             conversation.Id,
             [
-                ("user", request.UserMessage),
+                ("user", lastUserMessage),
                 ("assistant", lastAssistantText)
             ],
             cancellationToken);
 
-        return new AgentRunResult(conversation.Id, lastAssistantText);
+        return new AgentRunResult(conversation.Id, lastAssistantText, request.ModelId);
     }
 
     public async IAsyncEnumerable<AgentStreamChunk> StreamAsync(
@@ -130,72 +92,118 @@ public sealed class ServerAgentLoop
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
-        // Streaming path executes one model pass; tool calls are handled synchronously before additional deltas are emitted.
-        using var chatClient = _chatClientFactory.CreateChatClient(_settings);
-        var tools = new List<AITool>(_builtinTools.GetTools());
-        tools.AddRange(await _mcpHost.LoadToolsAsync(cancellationToken));
-        var toolMap = tools
-            .OfType<AIFunction>()
-            .ToDictionary(static t => t.Name, static t => t, StringComparer.OrdinalIgnoreCase);
+        await using var mcpScope = await _mcpHost.CreateToolScopeAsync(cancellationToken);
+        using var chatClient = _chatClientFactory.CreateChatClient(_settings, request.ModelId);
+        var tools = CombineTools(mcpScope.Tools);
+        var toolMap = BuildToolMap(tools);
 
         var conversation = await _conversations.EnsureConversationAsync(request.ConversationId, cancellationToken);
         var messages = await BuildMessagesAsync(request, conversation.Id, cancellationToken);
-        var options = new ChatOptions
-        {
-            Tools = tools,
-            ToolMode = ChatToolMode.Auto,
-            Temperature = (float?)_settings.Provider.Temperature,
-            TopP = (float?)_settings.Provider.TopP
-        };
+        var options = CreateChatOptions(tools);
 
+        var iterations = 0;
         var assistantBuilder = new System.Text.StringBuilder();
-        await foreach (var update in chatClient.GetStreamingResponseAsync(messages, options, cancellationToken))
+        var finishReason = "stop";
+        while (iterations < _settings.MaxToolIterations)
         {
-            if (!string.IsNullOrEmpty(update.Text))
+            iterations++;
+            var accumulator = new StreamingResponseAccumulator();
+            await foreach (var update in chatClient.GetStreamingResponseAsync(messages, options, cancellationToken))
             {
-                assistantBuilder.Append(update.Text);
-                yield return new AgentStreamChunk(update.Text, false);
+                accumulator.Add(update);
+                if (!string.IsNullOrEmpty(update.Text))
+                {
+                    assistantBuilder.Append(update.Text);
+                    yield return new AgentStreamChunk(update.Text, false);
+                }
             }
+
+            messages.Add(accumulator.ToAssistantMessage());
+            var functionCalls = accumulator.FunctionCalls;
+            if (functionCalls.Count == 0)
+            {
+                finishReason = "stop";
+                break;
+            }
+
+            finishReason = "tool_calls";
+            await ExecuteFunctionCallsAsync(functionCalls, toolMap, messages, cancellationToken);
         }
 
-        var assistantText = assistantBuilder.ToString();
-        messages.Add(new ChatMessage(ChatRole.Assistant, assistantText));
+        var lastUserMessage = GetLastUserMessage(request.ClientMessages);
+        await _conversations.AppendMessagesAsync(
+            conversation.Id,
+            [
+                ("user", lastUserMessage),
+                ("assistant", assistantBuilder.ToString())
+            ],
+            cancellationToken);
 
-        // Single tool round for streaming clients (sufficient for smoke test); full agent loop uses RunAsync.
-        var pendingCalls = messages
+        yield return new AgentStreamChunk(string.Empty, true, conversation.Id, finishReason);
+    }
+
+    private IReadOnlyList<AITool> CombineTools(IReadOnlyList<AITool> mcpTools)
+    {
+        var combined = new List<AITool>(mcpTools.Count + 8);
+        combined.AddRange(mcpTools);
+        combined.AddRange(_builtinTools.GetTools());
+        return combined;
+    }
+
+    private ChatOptions CreateChatOptions(IReadOnlyList<AITool> tools) => new()
+    {
+        Tools = [.. tools],
+        ToolMode = ChatToolMode.Auto,
+        Temperature = (float?)_settings.Provider.Temperature,
+        TopP = (float?)_settings.Provider.TopP
+    };
+
+    private Dictionary<string, AIFunction> BuildToolMap(IReadOnlyList<AITool> tools) =>
+        tools
+            .OfType<AIFunction>()
+            .ToDictionary(static t => t.Name, static t => t, StringComparer.OrdinalIgnoreCase);
+
+    private static List<FunctionCallContent> ExtractFunctionCalls(IEnumerable<ChatMessage> responseMessages) =>
+        responseMessages
             .SelectMany(static m => m.Contents)
             .OfType<FunctionCallContent>()
             .Where(static c => !c.InformationalOnly)
             .ToList();
 
-        foreach (var call in pendingCalls)
+    private async Task ExecuteFunctionCallsAsync(
+        IReadOnlyList<FunctionCallContent> functionCalls,
+        Dictionary<string, AIFunction> toolMap,
+        List<ChatMessage> messages,
+        CancellationToken cancellationToken
+    )
+    {
+        foreach (var call in functionCalls)
         {
             if (!toolMap.TryGetValue(call.Name, out var function))
             {
+                messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, $"Unknown tool '{call.Name}'.")]));
                 continue;
             }
 
             var argsJson = JsonSerializer.Serialize(call.Arguments);
             if (!await _approval.ApproveAsync(call.Name, argsJson, cancellationToken))
             {
+                messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, "Tool execution denied by approval policy.")]));
                 continue;
             }
 
-            var result = await function.InvokeAsync(new AIFunctionArguments(call.Arguments), cancellationToken);
-            assistantBuilder.AppendLine();
-            assistantBuilder.Append($"[tool:{call.Name}] {result}");
-            yield return new AgentStreamChunk($"\n[tool:{call.Name}] {result}", false);
+            try
+            {
+                var result = await function.InvokeAsync(new AIFunctionArguments(call.Arguments), cancellationToken);
+                var text = result?.ToString() ?? string.Empty;
+                messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, text)]));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Tool {ToolName} failed", call.Name);
+                messages.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, $"Tool error: {ex.Message}")]));
+            }
         }
-
-        await _conversations.AppendMessagesAsync(
-            conversation.Id,
-            [
-                ("user", request.UserMessage),
-                ("assistant", assistantBuilder.ToString())
-            ],
-            cancellationToken);
-
-        yield return new AgentStreamChunk(string.Empty, true, conversation.Id);
     }
 
     private async Task<List<ChatMessage>> BuildMessagesAsync(
@@ -214,25 +222,54 @@ public sealed class ServerAgentLoop
 
         messages.Add(new ChatMessage(ChatRole.System, system));
 
-        var history = await _conversations.GetMessagesAsync(conversationId, cancellationToken);
-        foreach (var row in history.TakeLast(40))
+        if (!string.IsNullOrWhiteSpace(request.ConversationId))
         {
-            var role = row.Role switch
+            var history = await _conversations.GetRecentMessagesAsync(conversationId, 40, cancellationToken);
+            foreach (var row in history)
             {
-                "assistant" => ChatRole.Assistant,
-                "system" => ChatRole.System,
-                _ => ChatRole.User
-            };
-            messages.Add(new ChatMessage(role, row.Content));
+                messages.Add(ToChatMessage(row.Role, row.Content));
+            }
+
+            var lastUser = GetLastUserMessage(request.ClientMessages);
+            if (history.Count == 0 || !string.Equals(history[^1].Content, lastUser, StringComparison.Ordinal))
+            {
+                messages.Add(new ChatMessage(ChatRole.User, lastUser));
+            }
+
+            return messages;
         }
 
-        messages.Add(new ChatMessage(ChatRole.User, request.UserMessage));
+        foreach (var entry in request.ClientMessages)
+        {
+            if (string.Equals(entry.Role, "system", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            messages.Add(ToChatMessage(entry.Role, entry.Content));
+        }
+
         return messages;
     }
+
+    private static ChatMessage ToChatMessage(string role, string content) =>
+        role.ToLowerInvariant() switch
+        {
+            "assistant" => new ChatMessage(ChatRole.Assistant, content),
+            "system" => new ChatMessage(ChatRole.System, content),
+            _ => new ChatMessage(ChatRole.User, content)
+        };
+
+    private static string GetLastUserMessage(IReadOnlyList<IncomingChatMessage> clientMessages)
+    {
+        for (var i = clientMessages.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(clientMessages[i].Role, "user", StringComparison.OrdinalIgnoreCase))
+            {
+                return clientMessages[i].Content;
+            }
+        }
+
+        throw new InvalidOperationException("At least one user message is required.");
+    }
 }
-
-public sealed record AgentRunRequest(string UserMessage, string? ConversationId, string? SystemPrompt);
-
-public sealed record AgentRunResult(string ConversationId, string AssistantMessage);
-
-public sealed record AgentStreamChunk(string Delta, bool IsDone, string? ConversationId = null);
