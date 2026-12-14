@@ -22,6 +22,10 @@
 # Mono auto generated files
 mono_crash.*
 
+# Headless server local smoke artifacts
+.smoke-data/
+.smoke-workspace/
+
 # Build results
 [Dd]ebug/
 [Dd]ebugPublic/
