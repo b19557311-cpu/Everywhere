@@ -16,6 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+export MOCK_PORT
 python3 "${ROOT}/tools/mock-openai-server.py" &
 MOCK_PID=$!
 sleep 0.5

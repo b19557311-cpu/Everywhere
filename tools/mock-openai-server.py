@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 
 
 def tool_result_text(messages: list[dict]) -> str | None:
@@ -29,6 +31,7 @@ def tool_result_text(messages: list[dict]) -> str | None:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MockOpenAI/1.0"
+    fixture_base: ClassVar[str] = "http://127.0.0.1:9898"
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -73,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
                     "type": "function",
                     "function": {
                         "name": "web_fetch",
-                        "arguments": json.dumps({"url": "http://127.0.0.1:9898/fixture"}),
+                        "arguments": json.dumps({"url": f"{Handler.fixture_base}/fixture"}),
                     },
                 }
             ]
@@ -103,7 +106,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     host = "127.0.0.1"
-    port = 9898
+    port = int(os.environ.get("MOCK_PORT", "9898"))
+    Handler.fixture_base = f"http://{host}:{port}"
     httpd = ThreadingHTTPServer((host, port), Handler)
     sys.stderr.write(f"Mock OpenAI listening on http://{host}:{port}/v1/chat/completions\n")
     httpd.serve_forever()

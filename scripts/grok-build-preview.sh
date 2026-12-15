@@ -10,6 +10,12 @@ SERVER_PORT="${SERVER_PORT:-8080}"
 MOCK_URL="http://127.0.0.1:${MOCK_PORT}"
 SERVER_URL="http://127.0.0.1:${SERVER_PORT}"
 
+cleanup() {
+  if [[ -n "${SERVER_PID:-}" ]]; then kill "${SERVER_PID}" 2>/dev/null || true; fi
+  if [[ -n "${MOCK_PID:-}" ]]; then kill "${MOCK_PID}" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
 if [[ -z "${EVERYWHERE_SERVER_API_TOKEN:-}" ]]; then
   echo "Set EVERYWHERE_SERVER_API_TOKEN before starting (do not commit the value)." >&2
   exit 1
@@ -25,12 +31,35 @@ export ASPNETCORE_URLS="http://127.0.0.1:${SERVER_PORT}"
 
 mkdir -p "${EVERYWHERE_SERVER_DATA_DIR}" "${EVERYWHERE_SERVER_WORKSPACE_DIR}"
 
+export MOCK_PORT
 python3 "${ROOT}/tools/mock-openai-server.py" &
-echo "mock-openai pid=$! port=${MOCK_PORT}"
-sleep 0.5
+MOCK_PID=$!
+echo "mock-openai pid=${MOCK_PID} port=${MOCK_PORT}"
 
 dotnet run --project "${ROOT}/src/Everywhere.Server/Everywhere.Server.csproj" --no-launch-profile &
-echo "everywhere-server pid=$! url=${SERVER_URL}"
-echo "Preview base: ${SERVER_URL} (healthz: ${SERVER_URL}/healthz)"
+SERVER_PID=$!
+echo "everywhere-server pid=${SERVER_PID} url=${SERVER_URL}"
 
-wait
+for _ in $(seq 1 120); do
+  if curl -fsS "${SERVER_URL}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+    set +e
+    wait "${SERVER_PID}"
+    exit_code=$?
+    set -e
+    echo "Everywhere.Server exited before /healthz became ready (exit ${exit_code})." >&2
+    exit "${exit_code}"
+  fi
+  sleep 0.5
+done
+
+if ! curl -fsS "${SERVER_URL}/healthz" >/dev/null 2>&1; then
+  echo "Timed out waiting for ${SERVER_URL}/healthz" >&2
+  exit 1
+fi
+
+echo "Preview ready: ${SERVER_URL} (healthz: ${SERVER_URL}/healthz)"
+
+wait "${SERVER_PID}"
