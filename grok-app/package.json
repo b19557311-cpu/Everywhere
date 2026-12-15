@@ -1,0 +1,8 @@
+{
+  "name": "everywhere-server",
+  "private": true,
+  "description": "Grok Build pack shell for Everywhere.Server (ASP.NET Core API runs as a separate process; see scripts/grok-build-preview.sh).",
+  "scripts": {
+    "build": "node ./scripts/validate-pack.js"
+  }
+}

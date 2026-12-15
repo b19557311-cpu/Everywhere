@@ -82,6 +82,13 @@ await using (var scope = app.Services.CreateAsyncScope())
 }
 
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/", () => Results.Content("""
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"/><title>Everywhere.Server</title></head>
+    <body><h1>Everywhere.Server</h1>
+    <p>Headless agent API. <a href="/healthz">/healthz</a> · /v1/models · /v1/chat/completions (auth required).</p>
+    </body></html>
+    """, "text/html"));
 
 app.UseAuthentication();
 app.UseAuthorization();

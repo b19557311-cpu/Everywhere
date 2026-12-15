@@ -25,6 +25,8 @@ mono_crash.*
 # Headless server local smoke artifacts
 .smoke-data/
 .smoke-workspace/
+.grok-preview-data/
+.grok-preview-workspace/
 
 # Build results
 [Dd]ebug/
