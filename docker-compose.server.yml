@@ -1,0 +1,30 @@
+services:
+  everywhere-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    image: everywhere-server:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    environment:
+      EVERYWHERE_SERVER_API_TOKEN: ${EVERYWHERE_SERVER_API_TOKEN}
+      EVERYWHERE_SERVER_PROVIDER_ENDPOINT: ${EVERYWHERE_SERVER_PROVIDER_ENDPOINT}
+      EVERYWHERE_SERVER_PROVIDER_MODEL: ${EVERYWHERE_SERVER_PROVIDER_MODEL:-mock-gpt}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-test-key}
+      EVERYWHERE_SERVER_ENABLE_SHELL: "false"
+    volumes:
+      - everywhere-server-data:/data
+      - everywhere-server-workspace:/workspace
+    read_only: true
+    tmpfs:
+      - /tmp
+
+volumes:
+  everywhere-server-data:
+  everywhere-server-workspace:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
