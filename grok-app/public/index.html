@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Everywhere.Server</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, sans-serif;
+        line-height: 1.5;
+      }
+      body {
+        max-width: 42rem;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      code {
+        font-size: 0.9em;
+      }
+      #status {
+        padding: 0.75rem 1rem;
+        border-radius: 0.5rem;
+        border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Everywhere.Server</h1>
+    <p>
+      Headless OpenAI-compatible agent API. Authenticated routes use
+      <code>Authorization: Bearer …</code> or <code>X-Everywhere-Token</code>.
+    </p>
+    <p id="status">Checking <code>/healthz</code>…</p>
+    <p>
+      <a href="/healthz"><code>/healthz</code></a> ·
+      <code>/v1/models</code> · <code>/v1/chat/completions</code>
+    </p>
+    <script>
+      fetch("/healthz")
+        .then((r) => r.json())
+        .then((j) => {
+          document.getElementById("status").textContent =
+            "Health: " + JSON.stringify(j);
+        })
+        .catch((e) => {
+          document.getElementById("status").textContent =
+            "Could not reach /healthz from this page (" + e + "). " +
+            "In agent preview, open the API origin directly.";
+        });
+    </script>
+  </body>
+</html>
